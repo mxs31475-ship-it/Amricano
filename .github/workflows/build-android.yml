@@ -14,6 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,9 +30,6 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Extract project ZIP
         shell: bash
         run: |
@@ -43,7 +41,7 @@ jobs:
           test -n "$APP_PACKAGE" || { echo 'ERROR: package.json was not found inside the ZIP.'; exit 1; }
           echo "APP_DIR=$(dirname "$APP_PACKAGE")" >> "$GITHUB_ENV"
 
-      - name: Install dependencies and Capacitor 9
+      - name: Install project dependencies and Capacitor 9
         working-directory: ${{ env.APP_DIR }}
         run: |
           set -euo pipefail
@@ -68,7 +66,7 @@ jobs:
           EOF
           npx cap add android
 
-      - name: Download Adhan and Salawat audio
+      - name: Download Adhan and Salawat MP3 files
         working-directory: ${{ env.APP_DIR }}
         shell: bash
         run: |
@@ -89,6 +87,7 @@ jobs:
               )
               if not match:
                   raise SystemExit(f'Could not find {array_name}')
+
               items = []
               for block in re.findall(r'\{([\s\S]*?)\}', match.group(1)):
                   item_id = re.search(r"\bid\s*:\s*'([^']+)'", block)
@@ -104,28 +103,37 @@ jobs:
               )
 
           total = 0
+
           for category, array_name in [
               ('adhan', 'ADHAN_VOICES'),
               ('salawat', 'SALAWAT_VOICES')
           ]:
               items = get_items(array_name)
               print(f'{array_name}: {len(items)} downloadable files')
+
               for item_id, url in items:
                   filename = re.sub(
                       r'[^a-z0-9_]', '_',
                       f'{category}_{item_id}'.lower()
                   ) + '.mp3'
+
                   request = urllib.request.Request(
-                      url, headers={'User-Agent': 'IslamiAndroidBuild/1.0'}
+                      url,
+                      headers={'User-Agent': 'IslamiAndroidBuild/1.0'}
                   )
+
                   try:
                       with urllib.request.urlopen(request, timeout=60) as response:
                           data = response.read()
                   except Exception as exc:
-                      raise SystemExit(f'Download failed for {item_id}: {exc}')
+                      raise SystemExit(
+                          f'Download failed for {item_id}: {exc}'
+                      )
 
                   if not valid_mp3(data):
-                      raise SystemExit(f'Invalid MP3 file: {item_id}')
+                      raise SystemExit(
+                          f'Invalid MP3 file: {item_id}'
+                      )
 
                   (output / filename).write_bytes(data)
                   total += 1
@@ -135,7 +143,7 @@ jobs:
           PY
           python3 /tmp/download_catalog_audio.py
 
-      - name: Sync and build APK
+      - name: Sync Capacitor and build APK
         working-directory: ${{ env.APP_DIR }}
         run: |
           set -euo pipefail
