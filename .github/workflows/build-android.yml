@@ -1,0 +1,153 @@
+
+name: Build Islami APK with Adhan and Salawat audio
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'hayah-source.zip'
+      - '.github/workflows/build-android.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Extract project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f hayah-source.zip || { echo 'ERROR: Upload hayah-source.zip to the repository root.'; exit 1; }
+          mkdir -p app-source
+          unzip -q hayah-source.zip -d app-source
+          APP_PACKAGE="$(find app-source -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
+          test -n "$APP_PACKAGE" || { echo 'ERROR: package.json was not found inside the ZIP.'; exit 1; }
+          echo "APP_DIR=$(dirname "$APP_PACKAGE")" >> "$GITHUB_ENV"
+
+      - name: Install dependencies and Capacitor 9
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --legacy-peer-deps
+          node -e "const p=require('./package.json'); const v=p.dependencies?.['@capacitor/core'] || p.devDependencies?.['@capacitor/core'] || ''; if (!/^\^?9\./.test(v)) throw new Error('Expected Capacitor 9.x; found '+v)"
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps @capacitor/cli@^9 @capacitor/android@^9
+
+      - name: Build web app
+        working-directory: ${{ env.APP_DIR }}
+        run: npm run build
+
+      - name: Create Android project
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.islami.app",
+            "appName": "إِسْلَامِي",
+            "webDir": "dist"
+          }
+          EOF
+          npx cap add android
+
+      - name: Download Adhan and Salawat audio
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/res/raw
+          cat > /tmp/download_catalog_audio.py <<'PY'
+          import pathlib, re, urllib.request
+
+          source = pathlib.Path('src/offline/catalog.ts').read_text(encoding='utf-8')
+          output = pathlib.Path('android/app/src/main/res/raw')
+          output.mkdir(parents=True, exist_ok=True)
+
+          def get_items(array_name):
+              match = re.search(
+                  r'export\s+const\s+' + re.escape(array_name) +
+                  r'\s*:[\s\S]*?=\s*\[([\s\S]*?)\];',
+                  source
+              )
+              if not match:
+                  raise SystemExit(f'Could not find {array_name}')
+              items = []
+              for block in re.findall(r'\{([\s\S]*?)\}', match.group(1)):
+                  item_id = re.search(r"\bid\s*:\s*'([^']+)'", block)
+                  url = re.search(r"\burl\s*:\s*'([^']+)'", block)
+                  if item_id and url:
+                      items.append((item_id.group(1), url.group(1)))
+              return items
+
+          def valid_mp3(data):
+              return data.startswith(b'ID3') or (
+                  len(data) > 2 and data[0] == 0xFF
+                  and (data[1] & 0xE0) == 0xE0
+              )
+
+          total = 0
+          for category, array_name in [
+              ('adhan', 'ADHAN_VOICES'),
+              ('salawat', 'SALAWAT_VOICES')
+          ]:
+              items = get_items(array_name)
+              print(f'{array_name}: {len(items)} downloadable files')
+              for item_id, url in items:
+                  filename = re.sub(
+                      r'[^a-z0-9_]', '_',
+                      f'{category}_{item_id}'.lower()
+                  ) + '.mp3'
+                  request = urllib.request.Request(
+                      url, headers={'User-Agent': 'IslamiAndroidBuild/1.0'}
+                  )
+                  try:
+                      with urllib.request.urlopen(request, timeout=60) as response:
+                          data = response.read()
+                  except Exception as exc:
+                      raise SystemExit(f'Download failed for {item_id}: {exc}')
+
+                  if not valid_mp3(data):
+                      raise SystemExit(f'Invalid MP3 file: {item_id}')
+
+                  (output / filename).write_bytes(data)
+                  total += 1
+                  print(f'Downloaded {filename}: {len(data)} bytes')
+
+          print(f'Success: {total} MP3 files added to Android resources.')
+          PY
+          python3 /tmp/download_catalog_audio.py
+
+      - name: Sync and build APK
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: islami-debug-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
